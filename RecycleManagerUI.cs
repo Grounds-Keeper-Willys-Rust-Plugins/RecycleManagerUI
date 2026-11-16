@@ -12,7 +12,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Recycle Manager UI", "Lucien Murray-Pitts", "0.3.1")]
+    [Info("Recycle Manager UI", "Lucien Murray-Pitts", "0.3.2")]
     [Description("Full-screen admin UI for editing Recycle Manager's configuration, including output overrides")]
     internal class RecycleManagerUI : RustPlugin
     {
@@ -688,8 +688,7 @@ namespace Oxide.Plugins
             {
                 try
                 {
-                    FileStorage.server.RemoveExact(crcValue, FileStorage.Type.png,
-                        CommunityEntity.ServerInstance.net.ID, 0u);
+                    FileStorage.server.Remove(CommunityEntity.ServerInstance.net.ID, crcValue);   // stored by CRC: part = crc
                 }
                 catch (Exception e)
                 {
@@ -863,7 +862,7 @@ namespace Oxide.Plugins
                     return null;
 
                 var stored = FileStorage.server
-                    .Store(bytes, FileStorage.Type.png, CommunityEntity.ServerInstance.net.ID)
+                    .StoreByCrc(CommunityEntity.ServerInstance.net.ID, FileStorage.Type.png, bytes)
                     .ToString(CultureInfo.InvariantCulture);
 
                 _skinPng[skinId] = stored;
