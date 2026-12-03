@@ -3,6 +3,16 @@ Admin UI for the RecycleManager for Rust Mode from https://github.com/WheteThung
 
 Open it with `/recyclemanagerui` (needs `recyclemanager.admin`). Edits are staged until **Save and apply**, which writes `RecycleManager.json` and reloads Recycle Manager.
 
+## Commands
+
+Both need the `recyclemanager.admin` permission.
+
+- `/recyclemanagerui` (chat) or `recyclemanagerui` (F1 console) -- opens the window.
+- `recyclemanagerui open` / `recyclemanagerui close` -- open or close it from the console or a key bind.
+- `recyclemanagerui tab <General|Overrides|Speed|Stages|Multipliers>` -- switches tab while the window is open.
+- The other `recyclemanagerui ...` sub-commands are what the window's buttons send (for example `stagemigrate` is **Move into table**). They are not meant to be typed.
+- Related, in Recycle Manager 2.3.0: `recyclemanager.stages` (server console or admin) prints the time, efficiency and "can run" in effect for every recycler type at every grid stage.
+
 ## Tabs
 
 - **General** -- the in-recycler Admin button, and a summary of the config.
@@ -18,5 +28,5 @@ Open it with `/recyclemanagerui` (needs `recyclemanager.admin`). Edits are stage
 
 ## Versions
 
-- **0.4.0** -- Grid stages tab, which replaces the Efficiency tab and the per-recycler rows of the Speed tab. The config path on the General tab follows Oxide or Carbon. The mouse pointer no longer jumps to the centre of the screen on every click (the cursor is held by its own element for as long as the window is open).
+- **0.4.0** -- Grid stages tab, which replaces the Efficiency tab and the per-recycler rows of the Speed tab (`tab Efficiency` no longer exists). The config path on the General tab follows Oxide or Carbon. The mouse pointer no longer jumps to the centre of the screen on every click (the cursor is held by its own element for as long as the window is open).
 - **0.3.2** -- Builds against Rust 2636's FileStorage API.

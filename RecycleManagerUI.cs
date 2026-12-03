@@ -124,7 +124,7 @@ namespace Oxide.Plugins
 
         #region State
 
-        private enum Tab { General, Overrides, Speed, Efficiency, Stages, Multipliers }
+        private enum Tab { General, Overrides, Speed, Stages, Multipliers }
 
         private enum KeyType { Item, Skin, DisplayName }
 
@@ -1363,7 +1363,7 @@ namespace Oxide.Plugins
             Sec(config, SecEfficiency)["Enabled"] = false;
         }
 
-        // What a blank efficiency cell falls back to: the Efficiency tab when it is on, else vanilla.
+        // What a blank efficiency cell falls back to: the old "Custom recycle efficiency" values while that is on and the stage table is off, else vanilla.
         private static float StageDefaultEfficiency(JObject config, string type, int stage, out string source)
         {
             var recyclerType = StageRecyclerType(type);
@@ -1885,15 +1885,6 @@ namespace Oxide.Plugins
         {
             ["editui"] = new Setting { Section = SecEditUi, Key = "Enabled", IsBool = true, Label = "In-recycler edit UI", Hint = "Shows the Admin button on the recycler loot panel" },
             ["speed.on"] = new Setting { Section = SecSpeed, Key = "Enabled", IsBool = true, Label = "Speed permissions and item multipliers", Hint = "Switches on both lists below. Seconds per recycler type and stage are on the Grid stages tab." },
-            ["speed.yellow"] = new Setting { Section = SecSpeed, Key = "Yellow recycler time (seconds)", Min = 0f, Max = 600f, Label = "Yellow recycler", Hint = "Seconds per cycle in safe zones" },
-            ["speed.greenoff"] = new Setting { Section = SecSpeed, Key = "Green recycler time without grid power (seconds)", Min = 0f, Max = 600f, Label = "Green, no grid power", Hint = "Seconds per cycle" },
-            ["speed.greenon"] = new Setting { Section = SecSpeed, Key = "Green recycler time with grid power (seconds)", Min = 0f, Max = 600f, Label = "Green, grid power", Hint = "Seconds per cycle" },
-            ["speed.red"] = new Setting { Section = SecSpeed, Key = "Red recycler time (seconds)", Min = 0f, Max = 600f, Label = "Red recycler", Hint = "Seconds per cycle" },
-            ["eff.on"] = new Setting { Section = SecEfficiency, Key = "Enabled", IsBool = true, Label = "Custom recycle efficiency", Hint = "Master switch for every value on this tab" },
-            ["eff.yellow"] = new Setting { Section = SecEfficiency, Key = "Yellow recycler efficiency", Min = 0f, Max = 10f, Label = "Yellow recycler", Hint = "Fraction of ingredients returned" },
-            ["eff.greenoff"] = new Setting { Section = SecEfficiency, Key = "Green recycler efficiency without grid power", Min = 0f, Max = 10f, Label = "Green, no grid power", Hint = "Fraction of ingredients returned" },
-            ["eff.greenon"] = new Setting { Section = SecEfficiency, Key = "Green recycler efficiency with grid power", Min = 0f, Max = 10f, Label = "Green, grid power", Hint = "Fraction of ingredients returned" },
-            ["eff.red"] = new Setting { Section = SecEfficiency, Key = "Red recycler efficiency", Min = 0f, Max = 10f, Label = "Red recycler", Hint = "Fraction of ingredients returned" },
             ["stages.on"] = new Setting { Section = SecStages, Key = "Enabled", IsBool = true, Label = "Settings by grid stage", Hint = "Master switch for this tab (needs Recycle Manager 2.3.0+)" },
             ["banner.on"] = new Setting { Section = SecBanner, Key = "Enabled", IsBool = true, Label = "Rates banner", Hint = "One line on the recycler screen: type, grid stage, % returned, seconds" },
             ["stack.default"] = new Setting { Section = SecMaxItems, Key = "Default percent", Min = 0f, Max = 100f, Label = "Default stack percent", Hint = "Percent of a full stack consumed per cycle" },
@@ -3159,9 +3150,6 @@ namespace Oxide.Plugins
                     case Tab.Speed:
                         DrawSpeedTab(c, content, state);
                         break;
-                    case Tab.Efficiency:
-                        DrawEfficiencyTab(c, content, state);
-                        break;
                     case Tab.Stages:
                         DrawStagesTab(c, content, state);
                         break;
@@ -3327,30 +3315,6 @@ namespace Oxide.Plugins
                 var col = i % 2;
                 var line = i / 2;
                 AddText(c, statPanel, stats[i], 12 + col * 480, 62 - line * 24, 470, 20, 12, ColTextDim);
-            }
-        }
-
-        private void DrawEfficiencyTab(CuiElementContainer c, string content, UiState state)
-        {
-            var top = ContentH - 14;
-
-            AddText(c, content, "Recycle efficiency", 16, top - 22, 400, 22, 15, ColText);
-            AddText(c, content, "Fraction of an item's ingredients returned. Vanilla green without grid power is 0.5.",
-                220, top - 22, 700, 22, 11, ColTextDim);
-            AddText(c, content, "Items with a custom output override ignore these values entirely.",
-                640, top - 22, 430, 22, 11, ColAmber);
-            top -= 34;
-
-            foreach (var id in new[] { "eff.on", "eff.yellow", "eff.greenoff", "eff.greenon", "eff.red" })
-            {
-                DrawSettingRow(c, content, state, id, 16, top - (RowH - 6), ContentW - 32);
-                top -= RowH;
-            }
-
-            if (!GetBool(state.Config, SecEfficiency, "Enabled"))
-            {
-                AddText(c, content, "Efficiency is switched off, so these values are ignored at runtime.",
-                    16, top - 26, 800, 22, 12, ColAmber);
             }
         }
 
