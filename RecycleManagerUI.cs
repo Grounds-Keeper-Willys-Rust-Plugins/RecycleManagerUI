@@ -12,7 +12,7 @@ using UnityEngine;
 
 namespace Oxide.Plugins
 {
-    [Info("Recycle Manager UI", "Lucien Murray-Pitts", "0.3.2")]
+    [Info("Recycle Manager UI", "Lucien Murray-Pitts", "0.4.0")]
     [Description("Full-screen admin UI for editing Recycle Manager's configuration, including output overrides")]
     internal class RecycleManagerUI : RustPlugin
     {
@@ -26,6 +26,9 @@ namespace Oxide.Plugins
         private const string TargetConfigName = "RecycleManager.json";
 
         private const string UiRoot = "RMUI.Root";
+        // Holds the cursor for as long as the UI is open, so redraws never leave a moment without one
+        // (that gap makes the client re-centre the pointer on every click).
+        private const string UiCursor = "RMUI.Cursor";
         private const string UiPicker = "RMUI.Picker";
         private const string UiEditor = "RMUI.Editor";
 
@@ -41,6 +44,15 @@ namespace Oxide.Plugins
         private const string SecMaxItems = "Max items in stack per recycle (% of max stack size)";
         private const string SecOutputMult = "Output multipliers";
         private const string SecOverride = "Override output";
+        private const string SecStages = "Custom settings by grid stage";
+        private const string SecBanner = "Rates banner on the recycler screen";
+
+        private const string KeyStageNumber = "Grid stage";
+        private const string KeyStageCanRun = "Can run";
+        private const string KeyStageTime = "Time (seconds)";
+        private const string KeyStageEfficiency = "Efficiency";
+        private const int StageCount = 5;
+        private static readonly string[] StageTypes = { "Yellow", "Green", "Red" };
 
         private const string KeyOverrideShortName = "Override output by input item short name";
         private const string KeyOverrideSkinId = "Override output by input item skin ID";
@@ -112,7 +124,7 @@ namespace Oxide.Plugins
 
         #region State
 
-        private enum Tab { General, Overrides, Speed, Efficiency, Multipliers }
+        private enum Tab { General, Overrides, Speed, Efficiency, Stages, Multipliers }
 
         private enum KeyType { Item, Skin, DisplayName }
 
@@ -256,6 +268,7 @@ namespace Oxide.Plugins
             foreach (var player in BasePlayer.activePlayerList)
             {
                 CuiHelper.DestroyUi(player, UiRoot);
+                CuiHelper.DestroyUi(player, UiCursor);
             }
 
             _states.Clear();
@@ -1158,6 +1171,230 @@ namespace Oxide.Plugins
             EnsureObject(overrides, KeyOverrideShortName);
             EnsureObject(overrides, KeyOverrideSkinId);
             EnsureObject(overrides, KeyOverrideDisplayName);
+
+            // Grid stage table (Recycle Manager 2.3.0). Older versions ignore these sections.
+            EnsureObject(config, SecStages);
+            var stages = (JObject)config[SecStages];
+            if (stages["Enabled"] == null || stages["Enabled"].Type != JTokenType.Boolean)
+            {
+                stages["Enabled"] = false;
+            }
+
+            foreach (var type in StageTypes)
+            {
+                EnsureStageArray(stages, type + " recycler");
+            }
+
+            EnsureObject(config, SecBanner);
+            var banner = (JObject)config[SecBanner];
+            if (banner["Enabled"] == null || banner["Enabled"].Type != JTokenType.Boolean)
+            {
+                banner["Enabled"] = true;
+            }
+        }
+
+        private static void EnsureStageArray(JObject stages, string key)
+        {
+            var existing = stages[key] as JArray ?? new JArray();
+            var byStage = new JObject[StageCount];
+            foreach (var token in existing)
+            {
+                if (token is JObject entry && entry[KeyStageNumber] != null
+                    && entry[KeyStageNumber].Type == JTokenType.Integer)
+                {
+                    var stage = entry.Value<int>(KeyStageNumber);
+                    if (stage >= 0 && stage < StageCount && byStage[stage] == null)
+                        byStage[stage] = entry;
+                }
+            }
+
+            var array = new JArray();
+            for (var i = 0; i < StageCount; i++)
+            {
+                var entry = byStage[i] ?? new JObject { [KeyStageNumber] = i };
+                foreach (var field in new[] { KeyStageCanRun, KeyStageTime, KeyStageEfficiency })
+                {
+                    if (entry[field] == null)
+                        entry[field] = JValue.CreateNull();
+                }
+
+                array.Add(entry);
+            }
+
+            stages[key] = array;
+        }
+
+        private static JObject StageEntry(JObject config, string type, int stage)
+        {
+            var array = Sec(config, SecStages)?[type + " recycler"] as JArray;
+            if (array == null)
+                return null;
+
+            foreach (var token in array)
+            {
+                if (token is JObject entry && entry[KeyStageNumber] != null && entry.Value<int>(KeyStageNumber) == stage)
+                    return entry;
+            }
+
+            return null;
+        }
+
+        private static float? StageFloat(JObject entry, string key)
+        {
+            var token = entry?[key];
+            return token != null && (token.Type == JTokenType.Float || token.Type == JTokenType.Integer)
+                ? token.Value<float>()
+                : (float?)null;
+        }
+
+        private static bool? StageBool(JObject entry, string key)
+        {
+            var token = entry?[key];
+            return token != null && token.Type == JTokenType.Boolean ? token.Value<bool>() : (bool?)null;
+        }
+
+        private static RecyclerConfig.RecyclerType StageRecyclerType(string type)
+        {
+            switch (type)
+            {
+                case "Yellow": return RecyclerConfig.RecyclerType.Yellow;
+                case "Red": return RecyclerConfig.RecyclerType.Red;
+                default: return RecyclerConfig.RecyclerType.Green;
+            }
+        }
+
+        // Recycler.GetRecyclerStats / RequiresPowergrid for any type and stage (same rules as Recycle Manager).
+        private static void VanillaStageStats(RecyclerConfig.RecyclerType type, int stage,
+            out float efficiency, out float duration, out bool canRun)
+        {
+            efficiency = 0;
+            duration = 0;
+            canRun = true;
+
+            var recyclerConfig = RecyclerConfig.instance;
+            if (recyclerConfig == null || !recyclerConfig.TryGetConfigForType(type, out var zone))
+                return;
+
+            var enabled = Powergrid.enabled;
+            var efficiencyBuff = type != RecyclerConfig.RecyclerType.Green || Powergrid.greenRecyclerFullEfficiencyStage < 0
+                ? enabled && stage >= zone.efficiencyBuffPowergridStage && zone.efficiencyBuffPowergridStage > 0
+                : stage >= Powergrid.greenRecyclerFullEfficiencyStage && zone.efficiencyBuffPowergridStage > 0;
+            var durationBuff = enabled && stage >= zone.durationBuffPowergridStage && zone.durationBuffPowergridStage > 0;
+
+            efficiency = efficiencyBuff ? zone.powergridEfficiency : zone.efficiency;
+            duration = durationBuff ? zone.powergridDuration : zone.duration;
+            canRun = !enabled || zone.requiredPowergridStageToUse <= 0 || stage >= zone.requiredPowergridStageToUse;
+        }
+
+        // What a blank time cell falls back to: the Speed tab when it is on, else vanilla.
+        private static float StageDefaultTime(JObject config, string type, int stage, out string source)
+        {
+            var recyclerType = StageRecyclerType(type);
+            VanillaStageStats(recyclerType, stage, out _, out var vanillaDuration, out _);
+
+            if (!GetBool(config, SecSpeed, "Enabled") || GetBool(config, SecStages, "Enabled"))
+            {
+                source = "vanilla";
+                return vanillaDuration;
+            }
+
+            source = "old tab";
+            switch (recyclerType)
+            {
+                case RecyclerConfig.RecyclerType.Yellow:
+                    return GetFloat(config, SecSpeed, "Yellow recycler time (seconds)", vanillaDuration);
+                case RecyclerConfig.RecyclerType.Red:
+                    return GetFloat(config, SecSpeed, "Red recycler time (seconds)", vanillaDuration);
+            }
+
+            var gridPower = RecyclerConfig.instance != null
+                && RecyclerConfig.instance.TryGetConfigForType(recyclerType, out var zone)
+                && Powergrid.enabled && stage >= zone.durationBuffPowergridStage && zone.durationBuffPowergridStage > 0;
+
+            return gridPower
+                ? GetFloat(config, SecSpeed, "Green recycler time with grid power (seconds)", vanillaDuration)
+                : GetFloat(config, SecSpeed, "Green recycler time without grid power (seconds)", vanillaDuration);
+        }
+
+        // Old per-type values (Speed / Efficiency tabs) only count while the stage table is off.
+        private static bool LegacyRatesActive(JObject config)
+        {
+            if (GetBool(config, SecStages, "Enabled"))
+                return false;
+
+            for (var i = 0; i < StageTypes.Length; i++)
+            {
+                for (var stage = 0; stage < StageCount; stage++)
+                {
+                    VanillaStageStats(StageRecyclerType(StageTypes[i]), stage, out var vanillaEfficiency, out var vanillaDuration, out _);
+                    if (Mathf.Abs(StageDefaultTime(config, StageTypes[i], stage, out _) - vanillaDuration) > 0.001f
+                        || Mathf.Abs(StageDefaultEfficiency(config, StageTypes[i], stage, out _) - vanillaEfficiency) > 0.0001f)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        // Copies whatever the old tabs give each type and stage into blank cells, then switches the table on.
+        private static void MigrateLegacyRates(JObject config)
+        {
+            foreach (var type in StageTypes)
+            {
+                for (var stage = 0; stage < StageCount; stage++)
+                {
+                    var entry = StageEntry(config, type, stage);
+                    if (entry == null)
+                        continue;
+
+                    VanillaStageStats(StageRecyclerType(type), stage, out var vanillaEfficiency, out var vanillaDuration, out _);
+                    var time = StageDefaultTime(config, type, stage, out _);
+                    var efficiency = StageDefaultEfficiency(config, type, stage, out _);
+
+                    if (StageFloat(entry, KeyStageTime) == null && Mathf.Abs(time - vanillaDuration) > 0.001f)
+                        entry[KeyStageTime] = time;
+
+                    if (StageFloat(entry, KeyStageEfficiency) == null && Mathf.Abs(efficiency - vanillaEfficiency) > 0.0001f)
+                        entry[KeyStageEfficiency] = efficiency;
+                }
+            }
+
+            Sec(config, SecStages)["Enabled"] = true;
+            Sec(config, SecEfficiency)["Enabled"] = false;
+        }
+
+        // What a blank efficiency cell falls back to: the Efficiency tab when it is on, else vanilla.
+        private static float StageDefaultEfficiency(JObject config, string type, int stage, out string source)
+        {
+            var recyclerType = StageRecyclerType(type);
+            VanillaStageStats(recyclerType, stage, out var vanillaEfficiency, out _, out _);
+
+            if (!GetBool(config, SecEfficiency, "Enabled") || GetBool(config, SecStages, "Enabled"))
+            {
+                source = "vanilla";
+                return vanillaEfficiency;
+            }
+
+            source = "old tab";
+            switch (recyclerType)
+            {
+                case RecyclerConfig.RecyclerType.Yellow:
+                    return GetFloat(config, SecEfficiency, "Yellow recycler efficiency", vanillaEfficiency);
+                case RecyclerConfig.RecyclerType.Red:
+                    return GetFloat(config, SecEfficiency, "Red recycler efficiency", vanillaEfficiency);
+            }
+
+            var gridPower = false;
+            if (RecyclerConfig.instance != null && RecyclerConfig.instance.TryGetConfigForType(recyclerType, out var zone))
+            {
+                gridPower = Powergrid.greenRecyclerFullEfficiencyStage < 0
+                    ? Powergrid.enabled && stage >= zone.efficiencyBuffPowergridStage && zone.efficiencyBuffPowergridStage > 0
+                    : stage >= Powergrid.greenRecyclerFullEfficiencyStage && zone.efficiencyBuffPowergridStage > 0;
+            }
+
+            return gridPower
+                ? GetFloat(config, SecEfficiency, "Green recycler efficiency with grid power", vanillaEfficiency)
+                : GetFloat(config, SecEfficiency, "Green recycler efficiency without grid power", vanillaEfficiency);
         }
 
         private static void EnsureObject(JObject parent, string key)
@@ -1191,6 +1428,14 @@ namespace Oxide.Plugins
                 error = $"Could not write {TargetConfigName}: {e.Message}";
                 return false;
             }
+        }
+
+        // "oxide/config/RecycleManager.json" on Oxide, "carbon/configs/RecycleManager.json" on Carbon.
+        private string ConfigPathForDisplay()
+        {
+            var dir = Interface.Oxide.ConfigDirectory.TrimEnd('/', '\\');
+            var parent = Path.GetFileName(Path.GetDirectoryName(dir) ?? "");
+            return $"{parent}/{Path.GetFileName(dir)}/{TargetConfigName}".TrimStart('/');
         }
 
         private void ReloadTargetPlugin()
@@ -1639,7 +1884,7 @@ namespace Oxide.Plugins
         private static readonly Dictionary<string, Setting> Settings = new Dictionary<string, Setting>
         {
             ["editui"] = new Setting { Section = SecEditUi, Key = "Enabled", IsBool = true, Label = "In-recycler edit UI", Hint = "Shows the Admin button on the recycler loot panel" },
-            ["speed.on"] = new Setting { Section = SecSpeed, Key = "Enabled", IsBool = true, Label = "Custom recycle speed", Hint = "Master switch for every value on this tab" },
+            ["speed.on"] = new Setting { Section = SecSpeed, Key = "Enabled", IsBool = true, Label = "Speed permissions and item multipliers", Hint = "Switches on both lists below. Seconds per recycler type and stage are on the Grid stages tab." },
             ["speed.yellow"] = new Setting { Section = SecSpeed, Key = "Yellow recycler time (seconds)", Min = 0f, Max = 600f, Label = "Yellow recycler", Hint = "Seconds per cycle in safe zones" },
             ["speed.greenoff"] = new Setting { Section = SecSpeed, Key = "Green recycler time without grid power (seconds)", Min = 0f, Max = 600f, Label = "Green, no grid power", Hint = "Seconds per cycle" },
             ["speed.greenon"] = new Setting { Section = SecSpeed, Key = "Green recycler time with grid power (seconds)", Min = 0f, Max = 600f, Label = "Green, grid power", Hint = "Seconds per cycle" },
@@ -1649,6 +1894,8 @@ namespace Oxide.Plugins
             ["eff.greenoff"] = new Setting { Section = SecEfficiency, Key = "Green recycler efficiency without grid power", Min = 0f, Max = 10f, Label = "Green, no grid power", Hint = "Fraction of ingredients returned" },
             ["eff.greenon"] = new Setting { Section = SecEfficiency, Key = "Green recycler efficiency with grid power", Min = 0f, Max = 10f, Label = "Green, grid power", Hint = "Fraction of ingredients returned" },
             ["eff.red"] = new Setting { Section = SecEfficiency, Key = "Red recycler efficiency", Min = 0f, Max = 10f, Label = "Red recycler", Hint = "Fraction of ingredients returned" },
+            ["stages.on"] = new Setting { Section = SecStages, Key = "Enabled", IsBool = true, Label = "Settings by grid stage", Hint = "Master switch for this tab (needs Recycle Manager 2.3.0+)" },
+            ["banner.on"] = new Setting { Section = SecBanner, Key = "Enabled", IsBool = true, Label = "Rates banner", Hint = "One line on the recycler screen: type, grid stage, % returned, seconds" },
             ["stack.default"] = new Setting { Section = SecMaxItems, Key = "Default percent", Min = 0f, Max = 100f, Label = "Default stack percent", Hint = "Percent of a full stack consumed per cycle" },
             ["out.default"] = new Setting { Section = SecOutputMult, Key = "Default multiplier", Min = 0f, Max = 1000f, Label = "Default output multiplier", Hint = "Applied to every recycler output" },
         };
@@ -1776,12 +2023,30 @@ namespace Oxide.Plugins
             }
 
             _states[player.userID] = state;
+
+            CuiHelper.AddUi(player, new CuiElementContainer
+            {
+                new CuiElement
+                {
+                    Parent = "Overlay",
+                    Name = UiCursor,
+                    DestroyUi = UiCursor,
+                    Components =
+                    {
+                        new CuiImageComponent { Color = ColClear },
+                        new CuiNeedsCursorComponent(),
+                        new CuiRectTransformComponent { AnchorMin = "0 0", AnchorMax = "0 0", OffsetMin = "0 0", OffsetMax = "1 1" },
+                    },
+                },
+            });
+
             Draw(player, state);
         }
 
         private void CloseUi(BasePlayer player)
         {
             CuiHelper.DestroyUi(player, UiRoot);
+            CuiHelper.DestroyUi(player, UiCursor);
             _states.Remove(player.userID);
         }
 
@@ -1810,6 +2075,71 @@ namespace Oxide.Plugins
                 case "toggle":
                 {
                     ToggleSetting(state, ArgAt(args, 1));
+                    break;
+                }
+
+                case "stagerun":
+                {
+                    // vanilla -> yes -> no -> vanilla
+                    var entry = StageEntry(state.Config, ArgAt(args, 1) ?? "", int.TryParse(ArgAt(args, 2), out var stage) ? stage : -1);
+                    if (entry == null)
+                        break;
+
+                    var current = StageBool(entry, KeyStageCanRun);
+                    entry[KeyStageCanRun] = current == null ? new JValue(true) : current.Value ? new JValue(false) : JValue.CreateNull();
+                    state.Dirty = true;
+                    break;
+                }
+
+                case "stageset":
+                {
+                    var entry = StageEntry(state.Config, ArgAt(args, 1) ?? "", int.TryParse(ArgAt(args, 2), out var stage) ? stage : -1);
+                    var field = ArgAt(args, 3);
+                    if (entry == null || (field != "time" && field != "eff"))
+                        break;
+
+                    var key = field == "time" ? KeyStageTime : KeyStageEfficiency;
+                    var text = JoinFrom(args, 4);
+                    if (text.Length == 0)
+                    {
+                        entry[key] = JValue.CreateNull();
+                    }
+                    else if (TryNum(text.TrimEnd('%', 's', ' '), out var value))
+                    {
+                        // Accept "60%" as 0.6 in the efficiency column.
+                        if (field == "eff" && text.TrimEnd().EndsWith("%"))
+                            value /= 100f;
+
+                        entry[key] = field == "time" ? Mathf.Clamp(value, 0f, 600f) : Mathf.Clamp(value, 0f, 10f);
+                    }
+                    else
+                    {
+                        break;
+                    }
+
+                    state.Dirty = true;
+                    break;
+                }
+
+                case "stagemigrate":
+                {
+                    MigrateLegacyRates(state.Config);
+                    state.Dirty = true;
+                    state.Status = "Old per-recycler values copied into the stage table. Save and apply to use them.";
+                    state.StatusColor = ColAmber;
+                    break;
+                }
+
+                case "stagereset":
+                {
+                    var entry = StageEntry(state.Config, ArgAt(args, 1) ?? "", int.TryParse(ArgAt(args, 2), out var stage) ? stage : -1);
+                    if (entry == null)
+                        break;
+
+                    entry[KeyStageCanRun] = JValue.CreateNull();
+                    entry[KeyStageTime] = JValue.CreateNull();
+                    entry[KeyStageEfficiency] = JValue.CreateNull();
+                    state.Dirty = true;
                     break;
                 }
 
@@ -2786,7 +3116,6 @@ namespace Oxide.Plugins
                 Components =
                 {
                     new CuiImageComponent { Color = ColShade },
-                    new CuiNeedsCursorComponent(),
                     new CuiRectTransformComponent { AnchorMin = "0 0", AnchorMax = "1 1" },
                 },
             });
@@ -2833,6 +3162,9 @@ namespace Oxide.Plugins
                     case Tab.Efficiency:
                         DrawEfficiencyTab(c, content, state);
                         break;
+                    case Tab.Stages:
+                        DrawStagesTab(c, content, state);
+                        break;
                     case Tab.Multipliers:
                         DrawMultipliersTab(c, content, state);
                         break;
@@ -2851,7 +3183,7 @@ namespace Oxide.Plugins
                 DrawEditor(c, win, state);
             }
 
-            CuiHelper.DestroyUi(player, UiRoot);
+            // The root carries DestroyUi = UiRoot, so the old window goes in the same packet.
             CuiHelper.AddUi(player, c);
         }
 
@@ -2885,7 +3217,7 @@ namespace Oxide.Plugins
                 new KeyValuePair<Tab, string>(Tab.General, "General"),
                 new KeyValuePair<Tab, string>(Tab.Overrides, "Overrides"),
                 new KeyValuePair<Tab, string>(Tab.Speed, "Speed"),
-                new KeyValuePair<Tab, string>(Tab.Efficiency, "Efficiency"),
+                new KeyValuePair<Tab, string>(Tab.Stages, "Grid stages"),
                 new KeyValuePair<Tab, string>(Tab.Multipliers, "Multipliers"),
             };
 
@@ -2959,7 +3291,7 @@ namespace Oxide.Plugins
             top -= 32;
 
             var info = AddPanel(c, content, 16, top - 108, ContentW - 32, 104, ColCard);
-            AddText(c, info, $"Config file: oxide/config/{TargetConfigName}", 12, 78, 900, 20, 12, ColTextDim);
+            AddText(c, info, $"Config file: {ConfigPathForDisplay()}", 12, 78, 900, 20, 12, ColTextDim);
             AddText(c, info, "Edits are staged in memory. Save and apply writes the file, then reloads Recycle Manager.",
                 12, 56, 1000, 20, 12, ColTextDim);
             AddText(c, info, "Recycle Manager reads its config only at load, so the reload is what makes changes take effect.",
@@ -3024,6 +3356,143 @@ namespace Oxide.Plugins
 
         #endregion
 
+        #region Grid stages tab
+
+        private void DrawStagesTab(CuiElementContainer c, string content, UiState state)
+        {
+            var top = ContentH - 14;
+            var currentStage = PowergridManager.GetCurrentStage(true);
+            var stageCount = PowergridStageConfig.instance != null ? PowergridStageConfig.instance.GetNumberOfStages() : 4;
+
+            AddText(c, content, "Settings by grid stage", 16, top - 22, 300, 22, 15, ColText);
+            AddText(c, content,
+                $"Heavy fuses in the power plant set one grid stage for the whole map. Grid stage now: {currentStage}/{stageCount}. " +
+                "Blank cells are vanilla.",
+                220, top - 22, 840, 22, 11, ColTextDim);
+            top -= 34;
+
+            var halfW = (ContentW - 48) / 2f;
+            DrawSettingRow(c, content, state, "stages.on", 16, top - (RowH - 6), halfW);
+            DrawSettingRow(c, content, state, "banner.on", 32 + halfW, top - (RowH - 6), halfW);
+            top -= RowH;
+
+            var enabled = GetBool(state.Config, SecStages, "Enabled");
+            if (!enabled && LegacyRatesActive(state.Config))
+            {
+                AddText(c, content, "Switched off, and older per-recycler speed/efficiency values are still in use. Move them into this table to see and edit them here:",
+                    16, top - 20, 860, 18, 11, ColAmber);
+                AddButton(c, content, "Move into table", "recyclemanagerui stagemigrate", ContentW - 176, top - 21, 160, 20, ColAmber, "0.1 0.1 0.1 1", 11);
+            }
+            else if (!enabled)
+            {
+                AddText(c, content, "Switched off: every recycler runs at vanilla rates, whatever is set below.",
+                    16, top - 20, 900, 18, 11, ColAmber);
+            }
+
+            top -= 22;
+
+            var gap = 12f;
+            var colW = (ContentW - 32 - gap * 2) / 3f;
+            for (var i = 0; i < StageTypes.Length; i++)
+            {
+                DrawStageColumn(c, content, state, StageTypes[i], 16 + i * (colW + gap), 8, colW, top - 8, currentStage);
+            }
+        }
+
+        private void DrawStageColumn(CuiElementContainer c, string parent, UiState state, string type,
+            float x, float y, float w, float h, int currentStage)
+        {
+            var panel = AddPanel(c, parent, x, y, w, h, ColCard);
+
+            string title, hint;
+            switch (type)
+            {
+                case "Yellow":
+                    title = "Yellow (safe zones)";
+                    hint = "Outpost, Bandit Camp";
+                    break;
+                case "Red":
+                    title = "Red";
+                    hint = "Vanilla: runs only at stage 4";
+                    break;
+                default:
+                    title = "Green (monuments)";
+                    hint = "Vanilla: 60% from stage 2, 4.5 s at stage 4";
+                    break;
+            }
+
+            AddText(c, panel, title, 10, h - 26, w - 20, 22, 13, ColText);
+            AddText(c, panel, hint, 10, h - 44, w - 20, 18, 10, ColTextDim);
+
+            const float colStage = 8f, colRun = 62f, colTime = 156f, colEff = 228f, colReset = 300f;
+            var headY = h - 66;
+            AddText(c, panel, "Stage", colStage, headY, 52, 18, 10, ColTextDim);
+            AddText(c, panel, "Can run", colRun, headY, 88, 18, 10, ColTextDim, TextAnchor.MiddleCenter);
+            AddText(c, panel, "Seconds", colTime, headY, 66, 18, 10, ColTextDim, TextAnchor.MiddleCenter);
+            AddText(c, panel, "Efficiency", colEff, headY, 66, 18, 10, ColTextDim, TextAnchor.MiddleCenter);
+
+            var rowsTop = headY - 4;
+            var rowStride = Mathf.Min(64f, (rowsTop - 6) / StageCount);
+            var rowH = rowStride - 4;
+
+            for (var stage = 0; stage < StageCount; stage++)
+            {
+                var entry = StageEntry(state.Config, type, stage);
+                var canRun = StageBool(entry, KeyStageCanRun);
+                var time = StageFloat(entry, KeyStageTime);
+                var efficiency = StageFloat(entry, KeyStageEfficiency);
+                var changed = canRun != null || time != null || efficiency != null;
+
+                var rowY = rowsTop - (stage + 1) * rowStride;
+                var row = AddPanel(c, panel, 4, rowY, w - 8, rowH, stage == currentStage ? ColAccentDim : ColCardAlt);
+
+                AddText(c, row, $"Stage {stage}", colStage - 4, rowH / 2f - 2, 60, 20, 12, changed ? ColAmber : ColText);
+                if (stage == currentStage)
+                {
+                    AddText(c, row, "now", colStage - 4, 4, 60, 14, 9, ColText);
+                }
+
+                VanillaStageStats(StageRecyclerType(type), stage, out _, out _, out var vanillaCanRun);
+                string runLabel, runColor;
+                if (canRun == null)
+                {
+                    runLabel = vanillaCanRun ? "vanilla: yes" : "vanilla: no";
+                    runColor = ColNeutral;
+                }
+                else
+                {
+                    runLabel = canRun.Value ? "Yes" : "No";
+                    runColor = canRun.Value ? ColGreen : ColRed;
+                }
+
+                var fieldY = rowH - 28;
+                AddButton(c, row, runLabel, $"recyclemanagerui stagerun {type} {stage}", colRun - 4, fieldY, 88, 24,
+                    runColor, ColText, 11);
+
+                var defaultTime = StageDefaultTime(state.Config, type, stage, out var timeSource);
+                AddInput(c, row, time != null ? FmtNum(time.Value) : "", $"recyclemanagerui stageset {type} {stage} time",
+                    colTime - 4, fieldY, 66, 24, 12, 8, TextAnchor.MiddleCenter);
+                AddText(c, row, time != null ? "set here" : $"{FmtNum(defaultTime)} s {timeSource}",
+                    colTime - 10, 2, 78, 14, 9, ColTextDim, TextAnchor.MiddleCenter);
+
+                var defaultEfficiency = StageDefaultEfficiency(state.Config, type, stage, out var efficiencySource);
+                AddInput(c, row, efficiency != null ? FmtNum(efficiency.Value) : "", $"recyclemanagerui stageset {type} {stage} eff",
+                    colEff - 4, fieldY, 66, 24, 12, 8, TextAnchor.MiddleCenter);
+                AddText(c, row, efficiency != null
+                        ? $"= {FmtNum(efficiency.Value * 100f)}%"
+                        : $"{FmtNum(defaultEfficiency * 100f)}% {efficiencySource}",
+                    colEff - 10, 2, 78, 14, 9, ColTextDim, TextAnchor.MiddleCenter);
+
+                if (changed)
+                {
+                    AddButton(c, row, "X", $"recyclemanagerui stagereset {type} {stage}", colReset - 4, fieldY, 24, 24,
+                        ColRed, ColText, 11);
+                }
+            }
+        }
+
+        #endregion
+
         #region Map editor (item -> number)
 
         private void DrawMapEditor(CuiElementContainer c, string parent, UiState state, string mapId,
@@ -3052,7 +3521,7 @@ namespace Oxide.Plugins
 
             if (entries.Count == 0)
             {
-                AddText(c, panel, "Nothing here yet. Every item falls back to the default above.",
+                AddText(c, panel, "Nothing here yet. Every item uses the seconds from the Grid stages tab.",
                     10, listTop - 26, w - 20, 22, 11, ColTextDim);
             }
 
@@ -3104,20 +3573,17 @@ namespace Oxide.Plugins
         {
             var top = ContentH - 14;
 
-            AddText(c, content, "Recycle speed", 16, top - 22, 300, 22, 15, ColText);
-            AddText(c, content, "Seconds per recycle cycle. Vanilla green without grid power is 5.",
-                160, top - 22, 700, 22, 11, ColTextDim);
+            AddText(c, content, "Speed modifiers", 16, top - 22, 300, 22, 15, ColText);
+            AddText(c, content, "These multiply the seconds per cycle set on the Grid stages tab (0.5 = twice as fast, 0 = instant).",
+                190, top - 22, 860, 22, 11, ColTextDim);
             top -= 34;
 
-            foreach (var id in new[] { "speed.on", "speed.yellow", "speed.greenoff", "speed.greenon", "speed.red" })
-            {
-                DrawSettingRow(c, content, state, id, 16, top - (RowH - 6), ContentW - 32);
-                top -= RowH;
-            }
+            DrawSettingRow(c, content, state, "speed.on", 16, top - (RowH - 6), ContentW - 32);
+            top -= RowH;
 
             if (!GetBool(state.Config, SecSpeed, "Enabled"))
             {
-                AddText(c, content, "Custom speed is switched off, so these values are ignored at runtime.",
+                AddText(c, content, "Switched off, so neither list below is used.",
                     16, top - 22, 800, 20, 11, ColAmber);
             }
 
